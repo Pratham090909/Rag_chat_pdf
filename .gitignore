@@ -1,0 +1,20 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+data/*.pdf
+data/users/
+data/*.db
+
+# tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# index cache (rag_pdf/index_store.py)
+.rag_cache/
