@@ -24,7 +24,7 @@ from .chat import ChatSession
 from .config import Config
 from .errors import ConfigurationError, RAGError
 from .evaluator import CaseResult, Evaluator, UnanswerableResult
-from .llm import LLMClient
+from .llm import make_judge
 from .logging_utils import setup_logging
 from .pipeline import RAGPipeline, Source
 
@@ -60,7 +60,9 @@ def _common_options(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="rebuild the index instead of loading it from .rag_cache/",
     )
-    parser.add_argument("--model", dest="llm_model", help="Groq model name")
+    parser.add_argument(
+        "--model", dest="llm_model", help="model name (Groq, or claude-* for Claude)"
+    )
     parser.add_argument("--final-k", type=int, help="passages sent to the model")
     parser.add_argument(
         "--no-expand",
@@ -125,7 +127,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also grade answers with an LLM judge (correctness and faithfulness)",
     )
-    ev.add_argument("--judge-model", dest="judge_model", help="Groq model for the judge")
+    ev.add_argument(
+        "--judge-model",
+        dest="judge_model",
+        help="judge model: claude-* for Claude, any other name for Groq "
+        "(default: the answer model)",
+    )
     ev.add_argument(
         "--retrieval-only",
         action="store_true",
@@ -151,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="require sign-in, with a folder of PDFs per user (needs RAG_WEB_SECRET_KEY)",
     )
-    srv.add_argument("--model", dest="llm_model", help="Groq model name")
+    srv.add_argument("--model", dest="llm_model", help="model name (Groq, or claude-* for Claude)")
     srv.add_argument("--final-k", type=int, help="passages sent to the model")
     srv.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     srv.add_argument("--log-format", choices=["text", "json"])
@@ -187,7 +194,8 @@ def _format_source(source: Source) -> str:
 
 
 def run_chat(args: argparse.Namespace, config: Config) -> None:
-    api_key = config.api_key() or getpass("Enter your GROQ API key: ")
+    provider = "Anthropic" if config.provider() == "claude" else "Groq"
+    api_key = config.api_key() or getpass(f"Enter your {provider} API key: ")
 
     print("Loading models...")
     pipeline = RAGPipeline(config, api_key=api_key)
@@ -224,6 +232,7 @@ def ask_and_print(session: ChatSession, question: str, stream: bool = True) -> N
     printed: list[str] = []
     status_text = {
         "web": "Not in the document: searching the web...",
+        "general": "Not in the document: answering from general knowledge...",
         "questions": "Writing questions...",
     }
 
@@ -270,7 +279,7 @@ def run_eval(args: argparse.Namespace, config: Config) -> int:
     pipeline.index_pdf(args.pdf)
     judge = None
     if args.judge and not args.retrieval_only:
-        judge = LLMClient(config, model=config.judge_model or config.llm_model)
+        judge = make_judge(config)
     evaluator = Evaluator(pipeline, final_k=config.final_k, judge=judge)
 
     with open(args.data, encoding="utf-8") as f:
@@ -444,7 +453,7 @@ def run_users(args: argparse.Namespace) -> None:
 
 def _run_settings(config: Config, args: argparse.Namespace) -> dict[str, Any]:
     """What produced these numbers, saved next to them. Never includes the API key."""
-    settings = config.model_dump(mode="json", exclude={"groq_api_key"})
+    settings = config.model_dump(mode="json", exclude={"groq_api_key", "anthropic_api_key"})
     settings.update(judge=args.judge, retrieval_only=args.retrieval_only, pdf=args.pdf)
     return settings
 

@@ -9,7 +9,7 @@
 </head>
 <body>
   <div class="layout">
-    <aside class="sidebar" aria-label="Documents">
+    <aside id="sidebar" class="sidebar" aria-label="Documents">
       <header class="brand">
         <span class="logo" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -74,15 +74,17 @@
     </aside>
 
     <main class="chat" aria-label="Conversation">
-      <div class="aurora" aria-hidden="true"></div>
       <header class="chat-header">
+        <button id="nav-toggle" class="icon-button nav-toggle" type="button" aria-label="Show documents" aria-controls="sidebar" aria-expanded="false" title="Documents">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+        </button>
         <div class="chat-heading">
           <h2 id="doc-title">Choose a document</h2>
           <p id="doc-status" class="muted small" role="status">Pick a PDF on the left to start.</p>
         </div>
         <button id="new-chat" class="button secondary" type="button" disabled>
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-          New chat
+          <span class="label">New chat</span>
         </button>
         <div class="progress" aria-hidden="true"></div>
       </header>
@@ -146,6 +148,7 @@
       <blockquote id="source-text" class="source-text"></blockquote>
       <a id="source-open" class="button secondary" target="_blank" rel="noopener">Open this page in the PDF</a>
     </aside>
+    <div id="nav-scrim" class="nav-scrim" aria-hidden="true"></div>
   </div>
 
   <div id="drop-overlay" class="drop-overlay" hidden aria-hidden="true">
@@ -157,6 +160,16 @@
       <p>Drop the PDF to upload it</p>
     </div>
   </div>
+
+  <dialog id="preview" class="preview" aria-labelledby="preview-title">
+    <header class="preview-header">
+      <span class="doc-icon" aria-hidden="true">PDF</span>
+      <h2 id="preview-title" class="preview-title">Document</h2>
+      <a id="preview-open" class="button secondary" target="_blank" rel="noopener">Open in new tab</a>
+      <button id="preview-close" class="icon-button" type="button" aria-label="Close preview" title="Close (Esc)">×</button>
+    </header>
+    <iframe id="preview-frame" class="preview-frame" title="PDF preview"></iframe>
+  </dialog>
 
   <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
   <div id="cite-preview" class="cite-preview" hidden aria-hidden="true">

@@ -1,9 +1,11 @@
 """All tunable settings in one place.
 
 Every field can be overridden by an environment variable prefixed with ``RAG_``
-(for example ``RAG_FINAL_K=5``) or by a line in a ``.env`` file. The Groq key is
-read from ``GROQ_API_KEY`` without the prefix. Explicit keyword arguments win over
-the environment: ``Config(final_k=5)``.
+(for example ``RAG_FINAL_K=5``) or by a line in a ``.env`` file. The API keys are
+read without the prefix: ``ANTHROPIC_API_KEY`` (Claude) and ``GROQ_API_KEY`` (Groq).
+The app uses Groq (``llm_provider="groq"``, the default). Claude is used only when
+``RAG_LLM_PROVIDER=claude`` is set; ``auto`` picks Claude when an Anthropic key is set.
+Explicit keyword arguments win over the environment: ``Config(final_k=5)``.
 """
 
 from pathlib import Path
@@ -25,10 +27,16 @@ class Config(BaseSettings):
 
     # credentials
     groq_api_key: SecretStr | None = Field(default=None, validation_alias="GROQ_API_KEY")
+    anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
 
     # models
-    llm_model: str = "openai/gpt-oss-120b"
-    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    # "groq" (default); "claude"; "auto": Claude when ANTHROPIC_API_KEY is set, else Groq
+    llm_provider: Literal["auto", "claude", "groq"] = "groq"
+    llm_model: str = "openai/gpt-oss-120b"  # Groq model; a claude-* name here is used for Claude
+    claude_model: str = "claude-opus-5-5"
+    # Claude's thinking effort: lower is faster and cheaper, higher is more careful
+    claude_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)  # Groq only
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
@@ -66,6 +74,9 @@ class Config(BaseSettings):
     web_results: int = Field(default=5, gt=0, le=10)  # search results sent to the LLM
     web_timeout: float = Field(default=10.0, gt=0)  # seconds
     web_region: str = "us-en"  # search region, e.g. "in-en", "uk-en"
+    # when neither the document nor the web answers, answer from the LLM's own knowledge
+    general_fallback: bool = True
+    small_talk: bool = True  # "hi", "thanks", "what can you do?" get a chat reply
     question_generation: bool = True  # "make 10 questions on ..." writes study questions
     question_passages: int = Field(default=12, gt=0)  # passages the questions are drawn from
 
@@ -87,5 +98,25 @@ class Config(BaseSettings):
             raise ValueError("bm25_weight and vector_weight cannot both be 0")
         return self
 
-    def api_key(self) -> str | None:
+    def provider(self) -> Literal["claude", "groq"]:
+        if self.llm_provider != "auto":
+            return self.llm_provider
+        return "claude" if self.anthropic_api_key else "groq"
+
+    def model_name(self) -> str:
+        """The model the active provider uses: ``--model claude-...`` picks a Claude model."""
+        if self.provider() == "claude":
+            return self.llm_model if self.llm_model.startswith("claude") else self.claude_model
+        return self.llm_model
+
+    def anthropic_api_key_value(self) -> str | None:
+        return self.anthropic_api_key.get_secret_value() if self.anthropic_api_key else None
+
+    def groq_api_key_value(self) -> str | None:
         return self.groq_api_key.get_secret_value() if self.groq_api_key else None
+
+    def api_key(self) -> str | None:
+        """The key of the active provider."""
+        if self.provider() == "claude":
+            return self.anthropic_api_key_value()
+        return self.groq_api_key_value()

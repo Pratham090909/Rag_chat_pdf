@@ -46,6 +46,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from flask import (
@@ -70,6 +71,7 @@ from .. import __version__
 from ..chat import ChatSession, Turn
 from ..config import Config
 from ..errors import RAGError
+from ..index_store import IndexStore, cache_key
 from ..pipeline import Answer, RAGPipeline, Source, strip_citations
 from ..retriever import Reranker
 from .accounts import User, UserStore
@@ -168,12 +170,18 @@ def create_app(
         user = current_user()
         return user.id if user else None
 
+    def is_cached(path: Path) -> bool:
+        """Whether ``path`` was processed before: its index is in the cache."""
+        if not config.cache_index:
+            return False
+        return IndexStore(config.cache_dir).path(cache_key(path, config)).is_dir()
+
     def registry() -> DocumentRegistry:
         key = owner()
         with registries_lock:
             if key not in registries:
                 folder = settings.data_dir if key is None else settings.user_dir(key)
-                registries[key] = DocumentRegistry(folder, factory, indexer)
+                registries[key] = DocumentRegistry(folder, factory, indexer, is_cached)
             return registries[key]
 
     # ---- cross-cutting
@@ -207,7 +215,9 @@ def create_app(
     @app.after_request
     def security_headers(response: Response) -> Response:
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
+        # the PDF may be shown inside the app's own preview popup; nothing else is framed
+        frame = "SAMEORIGIN" if request.endpoint == "document_file" else "DENY"
+        response.headers["X-Frame-Options"] = frame
         response.headers["Referrer-Policy"] = "no-referrer"
         # not on the PDF itself: the browser's PDF viewer can break under a page's CSP, and
         # nosniff (above) keeps the file from ever being read as HTML

@@ -1,4 +1,7 @@
+# secrets: never commit real keys (.env.example holds placeholders only)
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 *.pyc

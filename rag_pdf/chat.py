@@ -7,6 +7,7 @@ from langchain_core.documents import Document
 
 from .pipeline import Answer, RAGPipeline, strip_citations
 from .questions import is_question_request
+from .smalltalk import is_small_talk
 
 
 @dataclass
@@ -28,10 +29,15 @@ class ChatSession:
     LLM calls per question: one rewrite (standalone question and keyword query together)
     plus the answer. The first question needs no standalone rewrite.
 
-    Two extras, on unless the config or the arguments turn them off:
+    Extras, on unless the config or the arguments turn them off:
 
     - web fallback: when the document has no answer, search the web and answer from
       the results (one more LLM call), marked ``origin="web"``;
+    - general fallback: when the web doesn't answer either (or the search fails), the
+      LLM answers from its own knowledge, marked ``origin="general"``, so the user
+      always gets an answer along with the fact that it isn't from the PDF;
+    - small talk: "hi", "thanks", "what can you do?" get a chat reply
+      (``origin="chat"``) without searching anything;
     - study questions: a request such as "make 10 questions on risk factors" gets
       questions with cited answers instead of an answer.
     """
@@ -42,6 +48,8 @@ class ChatSession:
         *,
         web_fallback: bool | None = None,
         question_generation: bool | None = None,
+        general_fallback: bool | None = None,
+        small_talk: bool | None = None,
     ):
         self._pipeline = pipeline
         config = pipeline.config
@@ -49,6 +57,10 @@ class ChatSession:
         self.question_generation = (
             config.question_generation if question_generation is None else question_generation
         )
+        self.general_fallback = (
+            config.general_fallback if general_fallback is None else general_fallback
+        )
+        self.small_talk = config.small_talk if small_talk is None else small_talk
         self.turns: list[Turn] = []
 
     def reset(self) -> None:
@@ -80,9 +92,12 @@ class ChatSession:
     ) -> Answer:
         """Answer ``question`` in the context of earlier turns. ``on_token`` receives the
         answer text as it streams in (see RAGPipeline.generate). ``on_status`` hears
-        "questions" before study questions are written and "web" before a web search;
-        text streamed before "web" belonged to the document answer and is replaced."""
-        if self.question_generation and is_question_request(question):
+        "questions" before study questions are written, "web" before a web search and
+        "general" before a general-knowledge answer; text streamed before "web" or
+        "general" belonged to a not-found answer and is replaced."""
+        if self.small_talk and is_small_talk(question):
+            answer = self._pipeline.small_talk(question, self._history_text(), on_token)
+        elif self.question_generation and is_question_request(question):
             if on_status:
                 on_status("questions")
             answer = self._pipeline.study_questions(question)
@@ -97,5 +112,11 @@ class ChatSession:
                 answer = self._pipeline.web_answer(
                     question, retrieved.history, on_token, query=retrieved.standalone
                 )
+            if not answer.found and self.general_fallback:
+                if on_status:
+                    on_status("general")
+                general = self._pipeline.general_answer(question, retrieved.history, on_token)
+                if general.found:
+                    answer = general
         self.turns.append(Turn(question, strip_citations(answer.text)))
         return answer
