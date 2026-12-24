@@ -3,9 +3,9 @@
 Every field can be overridden by an environment variable prefixed with ``RAG_``
 (for example ``RAG_FINAL_K=5``) or by a line in a ``.env`` file. The API keys are
 read without the prefix: ``ANTHROPIC_API_KEY`` (Claude) and ``GROQ_API_KEY`` (Groq).
-With ``llm_provider="auto"`` (the default) the app uses Claude when an Anthropic key is
-set, and Groq otherwise. Explicit keyword arguments win over
-the environment: ``Config(final_k=5)``.
+The app uses Groq (``llm_provider="groq"``, the default). Claude is used only when
+``RAG_LLM_PROVIDER=claude`` is set; ``auto`` picks Claude when an Anthropic key is set.
+Explicit keyword arguments win over the environment: ``Config(final_k=5)``.
 """
 
 from pathlib import Path
@@ -30,8 +30,8 @@ class Config(BaseSettings):
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
 
     # models
-    # "auto": Claude when ANTHROPIC_API_KEY is set, otherwise Groq
-    llm_provider: Literal["auto", "claude", "groq"] = "auto"
+    # "groq" (default); "claude"; "auto": Claude when ANTHROPIC_API_KEY is set, else Groq
+    llm_provider: Literal["auto", "claude", "groq"] = "groq"
     llm_model: str = "openai/gpt-oss-120b"  # Groq model; a claude-* name here is used for Claude
     claude_model: str = "claude-opus-5-5"
     # Claude's thinking effort: lower is faster and cheaper, higher is more careful

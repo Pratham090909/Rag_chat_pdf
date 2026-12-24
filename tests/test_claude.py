@@ -58,7 +58,7 @@ class FakeMessages:
 
 
 def _client(messages: FakeMessages, **config) -> ClaudeClient:
-    cfg = Config(_env_file=None, anthropic_api_key="sk-ant-test", **config)
+    cfg = Config(_env_file=None, anthropic_api_key="sk-ant-test", llm_provider="claude", **config)
     client = ClaudeClient(cfg)
     client._client = SimpleNamespace(beta=SimpleNamespace(messages=messages))
     return client
@@ -72,15 +72,23 @@ def _status_error(cls, status):
 # ---------------------------------------------------------------- provider choice
 
 
-def test_auto_picks_claude_when_an_anthropic_key_is_set():
+def test_groq_is_the_default_even_with_an_anthropic_key():
     cfg = Config(_env_file=None, anthropic_api_key="sk-ant-x", groq_api_key="gsk_x")
+    assert cfg.provider() == "groq" and cfg.api_key() == "gsk_x"
+    assert isinstance(make_llm(cfg), LLMClient)
+
+
+def test_auto_picks_claude_when_an_anthropic_key_is_set():
+    cfg = Config(
+        _env_file=None, anthropic_api_key="sk-ant-x", groq_api_key="gsk_x", llm_provider="auto"
+    )
     assert cfg.provider() == "claude" and cfg.api_key() == "sk-ant-x"
     assert cfg.model_name() == "claude-opus-5-5"
     assert isinstance(make_llm(cfg), ClaudeClient)
 
 
 def test_auto_picks_groq_without_an_anthropic_key():
-    cfg = Config(_env_file=None, groq_api_key="gsk_x")
+    cfg = Config(_env_file=None, groq_api_key="gsk_x", llm_provider="auto")
     assert cfg.provider() == "groq" and cfg.model_name() == "openai/gpt-oss-120b"
     assert isinstance(make_llm(cfg), LLMClient)
 
@@ -91,21 +99,27 @@ def test_provider_can_be_forced():
 
 
 def test_a_claude_model_name_in_llm_model_is_used_for_claude():
-    cfg = Config(_env_file=None, anthropic_api_key="k", llm_model="claude-sonnet-5-5")
+    cfg = Config(
+        _env_file=None, anthropic_api_key="k", llm_model="claude-sonnet-5-5", llm_provider="claude"
+    )
     assert cfg.model_name() == "claude-sonnet-5-5"
 
 
 @pytest.mark.parametrize(
     ("judge_model", "client", "model"),
     [
-        (None, ClaudeClient, "claude-opus-5-5"),  # unset: the answer model
+        (None, ClaudeClient, "claude-opus-5-5"),  # unset: the answer model (Claude here)
         ("openai/gpt-oss-20b", LLMClient, "openai/gpt-oss-20b"),  # Groq judge, Claude answers
         ("claude-haiku-5-5", ClaudeClient, "claude-haiku-5-5"),
     ],
 )
 def test_the_judge_provider_follows_the_judge_model_name(judge_model, client, model):
     cfg = Config(
-        _env_file=None, anthropic_api_key="sk-ant-x", groq_api_key="gsk_x", judge_model=judge_model
+        _env_file=None,
+        anthropic_api_key="sk-ant-x",
+        groq_api_key="gsk_x",
+        llm_provider="claude",
+        judge_model=judge_model,
     )
     judge = make_judge(cfg)
     assert isinstance(judge, client) and judge.model_name == model
@@ -113,7 +127,7 @@ def test_the_judge_provider_follows_the_judge_model_name(judge_model, client, mo
 
 def test_anthropic_key_comes_from_the_env_file(tmp_path):
     env = tmp_path / ".env"
-    env.write_text("ANTHROPIC_API_KEY=from_file\n")
+    env.write_text("ANTHROPIC_API_KEY=from_file\nRAG_LLM_PROVIDER=claude\n")
     cfg = Config(_env_file=env)
     assert cfg.provider() == "claude" and cfg.api_key() == "from_file"
     assert "from_file" not in repr(cfg)
