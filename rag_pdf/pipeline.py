@@ -14,7 +14,7 @@ from .chunker import SectionChunker, strip_header
 from .config import Config
 from .errors import WebSearchError
 from .index_store import INDEX_SETTINGS, CachedIndex, IndexStore, cache_key
-from .llm import CompletionModel, LLMClient, QueryRewriter, StreamingModel, parse_json_object
+from .llm import CompletionModel, QueryRewriter, StreamingModel, make_llm, parse_json_object
 from .loader import PDFLoader
 from .logging_utils import timed
 from .questions import format_questions, request_topic
@@ -49,7 +49,9 @@ class Answer:
     found: bool = True
     sources: list[Source] = field(default_factory=list)
     documents: list[Document] = field(default_factory=list)
-    origin: str = "document"  # "web" when it was answered from a web search
+    # "document"; "web" (from a web search); "general" (the LLM's own knowledge, when
+    # neither the document nor the web answered); "chat" (a reply to small talk)
+    origin: str = "document"
 
 
 def parse_citations(text: str, n_passages: int) -> list[int]:
@@ -70,6 +72,7 @@ def strip_citations(text: str) -> str:
 WEB_NOT_FOUND = "I couldn't find that in the document or in a web search."
 WEB_FAILED = prompts.NOT_FOUND + " A web search was tried but failed."
 NO_QUESTIONS = "I couldn't find anything in the document to ask questions about that."
+SMALL_TALK_DEFAULT = "Hi! Ask me anything about your PDF, or any other question."
 
 
 class RAGPipeline:
@@ -112,7 +115,7 @@ class RAGPipeline:
     def llm(self) -> CompletionModel:
         """Created on first use, so retrieval-only work needs no API key."""
         if self._llm is None:
-            self._llm = LLMClient(self.config, self._api_key)
+            self._llm = make_llm(self.config, self._api_key)
         return self._llm
 
     @property
@@ -296,6 +299,33 @@ class RAGPipeline:
             "web answer", extra={"results": len(results), "cited": citations, "latency_ms": t["ms"]}
         )
         return Answer(question, text, found=True, sources=sources, origin="web")
+
+    def general_answer(
+        self,
+        question: str,
+        history: str = "",
+        on_token: Callable[[str], None] | None = None,
+    ) -> Answer:
+        """Answer from the LLM's own knowledge, for questions neither the document nor
+        a web search could answer. Marked ``origin="general"``; it has no sources."""
+        with timed() as t:
+            reply = self._reply(prompts.general_answer(history, question), on_token)
+        found, text = self._parse_answer(reply)
+        logger.info("general answer", extra={"found": found, "latency_ms": t["ms"]})
+        if not found:
+            return Answer(question, prompts.NOT_FOUND, found=False, origin="general")
+        return Answer(question, strip_citations(text), found=True, origin="general")
+
+    def small_talk(
+        self,
+        message: str,
+        history: str = "",
+        on_token: Callable[[str], None] | None = None,
+    ) -> Answer:
+        """A chat reply to a greeting, thanks and the like: no retrieval, no sources."""
+        reply = self._reply(prompts.small_talk(history, message), on_token)
+        found, text = self._parse_answer(reply)
+        return Answer(message, text if found else SMALL_TALK_DEFAULT, found=True, origin="chat")
 
     @staticmethod
     def _web_source(ref: int, result: WebResult) -> Source:

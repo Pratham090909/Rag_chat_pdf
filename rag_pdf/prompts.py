@@ -125,6 +125,48 @@ Respond with a JSON object only, without markdown fences:
 <question>{_escape(question)}</question>"""
 
 
+def general_answer(history: str, question: str) -> str:
+    return f"""You are a helpful chatbot. The user is reading a PDF document and asked something
+the document does not cover, so answer it yourself from your general knowledge, the way
+a knowledgeable assistant would in a normal chat.
+
+Rules:
+- Answer the question directly and helpfully. Keep it short: a few sentences or a short
+  list. If the question is a single word or term, explain what it means.
+- Do not say or imply that your answer comes from the document, and use no [n] markers.
+- Use the conversation history only to understand what the question refers to.
+- If the question can only be answered from the document itself (for example "what does
+  section 4 say?") or you genuinely don't know, set "found" to false and leave "answer"
+  empty. Never invent specific figures, names or dates you are unsure of.
+
+Respond with a JSON object only, without markdown fences:
+{{"found": true, "answer": "<plain-text answer>"}}
+
+<history>
+{_escape(history)}
+</history>
+
+<question>{_escape(question)}</question>"""
+
+
+def small_talk(history: str, message: str) -> str:
+    return f"""You are a friendly chatbot that helps the user with a PDF document they uploaded:
+you answer questions about it (citing its pages), explain terms, answer general
+questions, and write study questions or quizzes from it.
+The user's message is small talk (a greeting, thanks, "what can you do?" and the like).
+Reply naturally in one to three sentences, and where it fits invite them to ask about
+their PDF.
+
+Respond with a JSON object only, without markdown fences:
+{{"found": true, "answer": "<your reply>"}}
+
+<history>
+{_escape(history)}
+</history>
+
+<question>{_escape(message)}</question>"""
+
+
 def study_questions(request: str, passages: str) -> str:
     return f"""You write study questions about a PDF document from the passages below, each
 marked with an id.

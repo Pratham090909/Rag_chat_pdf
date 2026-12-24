@@ -294,7 +294,13 @@ class Evaluator:
             history = ""
             if case.history:
                 # the extras would change what is measured: answers from the document only
-                session = ChatSession(self._pipeline, web_fallback=False, question_generation=False)
+                session = ChatSession(
+                    self._pipeline,
+                    web_fallback=False,
+                    question_generation=False,
+                    general_fallback=False,
+                    small_talk=False,
+                )
                 for earlier in case.history:
                     session.ask(earlier)
                 retrieved = session.retrieve(case.question, final_k=self._final_k)

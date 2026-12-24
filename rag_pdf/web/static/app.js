@@ -57,7 +57,27 @@ const state = {
   seen: new Set(), // ids of list items already shown: only new ones animate in
   justReady: new Set(), // documents that just finished indexing: their card flashes once
   countedKey: null, // the header numbers count up once per document
+  resumeId: null, // a saved conversation to reopen once the document is ready
 };
+
+// The open document and conversation are remembered in the browser, so a reload (or a
+// server restart) reopens them where you left off. Per user when accounts are on.
+const LAST_KEY = `rag-pdf-last:${el.username ? el.username.textContent : ""}`;
+function rememberPlace() {
+  try {
+    localStorage.setItem(
+      LAST_KEY,
+      JSON.stringify({ documentId: state.selectedId, sessionId: state.sessionId }),
+    );
+  } catch (_) { /* storage blocked: nothing is restored on reload */ }
+}
+function lastPlace() {
+  try {
+    return JSON.parse(localStorage.getItem(LAST_KEY) || "null");
+  } catch (_) {
+    return null;
+  }
+}
 
 // ------------------------------------------------------------------ motion helpers
 
@@ -210,12 +230,36 @@ function renderDocuments() {
     text.append(name, meta);
 
     button.append(icon, text);
-    button.addEventListener("click", () => selectDocument(doc.id));
+    button.addEventListener("click", () => {
+      openPreview(doc);
+      selectDocument(doc.id);
+    });
     item.append(button);
     markNew(item, `doc:${doc.id}`);
     el.documents.append(item);
   }
 }
+
+// The PDF in a popup on the page, shown by the browser's own PDF viewer.
+const preview = {
+  dialog: $("preview"),
+  title: $("preview-title"),
+  frame: $("preview-frame"),
+  open: $("preview-open"),
+};
+function openPreview(doc) {
+  const url = `/api/documents/${encodeURIComponent(doc.id)}/file`;
+  preview.title.textContent = doc.name;
+  preview.title.title = doc.name;
+  preview.open.href = url;
+  if (preview.frame.getAttribute("src") !== url) preview.frame.src = url; // keep the page
+  if (!preview.dialog.open) preview.dialog.showModal();
+}
+$("preview-close").addEventListener("click", () => preview.dialog.close());
+// a click on the dimmed area around the popup closes it
+preview.dialog.addEventListener("click", (event) => {
+  if (event.target === preview.dialog) preview.dialog.close();
+});
 
 function renderDocumentStatus(doc) {
   updateLoading();
@@ -240,11 +284,14 @@ function renderDocumentStatus(doc) {
   }
 }
 
-async function selectDocument(id) {
+// resumeId: a saved conversation of this document to reopen instead of starting a new one
+async function selectDocument(id, resumeId = null) {
   if (state.busy) return;
   if (id !== state.selectedId) replay(el.heading, "swap");
   state.selectedId = id;
   state.sessionId = null;
+  state.resumeId = resumeId;
+  rememberPlace();
   state.conversations = [];
   renderConversations();
   clearMessages();
@@ -259,10 +306,24 @@ async function selectDocument(id) {
     updateDocument(doc);
   }
   if (doc.status === "ready") {
-    await startSession();
+    await resumeOrStart();
   } else {
     schedulePollIfIndexing();
   }
+}
+
+// Reopen the conversation to resume, if any; a new one if it is gone or was never saved
+// (a chat is saved with its first answer).
+async function resumeOrStart() {
+  const resumeId = state.resumeId;
+  state.resumeId = null;
+  if (resumeId) {
+    try {
+      await startSession(resumeId);
+      return;
+    } catch (_) { /* deleted, or never saved: start fresh */ }
+  }
+  await startSession();
 }
 
 function updateDocument(doc) {
@@ -282,7 +343,7 @@ function schedulePollIfIndexing() {
       await loadDocuments();
       const after = currentDocument();
       if (after && before && before.status !== "ready" && after.status === "ready") {
-        await startSession();
+        await resumeOrStart();
       }
     } catch (error) {
       el.docStatus.textContent = `Lost contact with the server: ${error.message}`;
@@ -321,6 +382,7 @@ async function startSession(conversationId = null) {
   if (conversationId) body.conversation_id = conversationId;
   const data = await (await postJSON("/api/sessions", body)).json();
   state.sessionId = data.session_id;
+  rememberPlace();
   updateDocument(data.document);
   clearMessages();
   closeSource();
@@ -451,12 +513,11 @@ async function ask(question) {
   addMessage("user").body.textContent = question;
   const reply = addMessage("assistant");
   reply.node.classList.add("pending");
-  let thinking = typingIndicator();
-  reply.body.replaceChildren(thinking.node);
+  reply.body.replaceChildren(thinkingIndicator());
   updateLoading();
   scrollToBottom();
 
-  let streamed = "";
+  const words = wordStream(reply.body);
   try {
     const response = await postJSON(
       `/api/sessions/${state.sessionId}/ask`,
@@ -464,34 +525,27 @@ async function ask(question) {
       { signal: state.controller.signal },
     );
     await readEvents(response, {
-      token: (data) => {
-        streamed += data.text;
-        thinking.stop();
-        reply.body.classList.add("streaming");
-        reply.body.textContent = streamed;
-        scrollToBottom();
+      token: (data) => words.push(data.text),
+      // not in the document, so the web or general knowledge is tried next: the text
+      // so far belonged to the "not found" answer
+      status: () => {
+        words.reset();
+        reply.body.replaceChildren(thinkingIndicator());
       },
-      // not in the document: search the web; or a request to write questions
-      status: (data) => {
-        const stages = STATUS_STAGES[data.stage];
-        if (!stages) return;
-        thinking.stop();
-        streamed = ""; // text so far belonged to the "not found" document answer
-        reply.body.classList.remove("streaming");
-        thinking = typingIndicator(stages);
-        reply.body.replaceChildren(thinking.node);
-        scrollToBottom();
+      done: async (data) => {
+        // an answer that was not streamed (study questions) is shown word by word too
+        if (!words.text && data.found) words.push(data.text);
+        await words.finish();
+        renderAnswer(reply, data);
       },
-      done: (data) => renderAnswer(reply, data),
       error: (data) => renderError(reply, data.message),
     });
   } catch (error) {
-    if (error.name === "AbortError") renderStopped(reply, streamed);
+    if (error.name === "AbortError") renderStopped(reply, words.text);
     else renderError(reply, error.message);
   } finally {
-    thinking.stop();
+    words.stop();
     reply.node.classList.remove("pending");
-    reply.body.classList.remove("streaming");
     state.busy = false;
     state.controller = null;
     updateLoading();
@@ -504,46 +558,106 @@ async function ask(question) {
   loadConversations().catch(() => {}); // the answer is saved: show it in the list
 }
 
-// Bouncing dots and a label that moves through the stages of an answer while the
-// document is searched; stop() ends the timer once text arrives or the answer ends.
-const STAGES = [
-  "Searching the document…",
-  "Ranking the best passages…",
-  "Reading the passages…",
-  "Writing the answer…",
-];
-const STATUS_STAGES = {
-  web: ["Not in your PDF — searching the web…", "Reading the search results…", "Writing the answer…"],
-  questions: ["Picking passages from your PDF…", "Writing questions…", "Checking the answers…"],
+const ORIGIN_BADGES = {
+  web: "Not in your PDF · answered from a web search",
+  general: "Not in your PDF · answered from general knowledge",
 };
-const STAGE_MS = 1400;
 
-function typingIndicator(stages = STAGES) {
-  const wrap = document.createElement("span");
-  wrap.className = "typing";
+// Until the first words arrive: three soft dots, nothing else.
+function thinkingIndicator() {
   const dots = document.createElement("span");
-  dots.className = "dots";
+  dots.className = "thinking";
+  dots.setAttribute("role", "status");
+  dots.setAttribute("aria-label", "Thinking");
   dots.append(document.createElement("i"), document.createElement("i"), document.createElement("i"));
-  const label = document.createElement("span");
-  label.className = "shimmer";
-  label.textContent = stages[0];
-  const progress = document.createElement("span");
-  progress.className = "steps-done";
-  progress.setAttribute("aria-hidden", "true");
-  const marks = stages.map(() => document.createElement("i"));
-  marks[0].classList.add("on");
-  progress.append(...marks);
-  wrap.append(dots, label, progress);
+  return dots;
+}
 
-  let stage = 0;
-  const timer = setInterval(() => {
-    if (stage >= stages.length - 1) return;
-    stage += 1;
-    label.textContent = stages[stage];
-    marks[stage].classList.add("on");
-    replay(label, "swap");
-  }, STAGE_MS);
-  return { node: wrap, stop: () => clearInterval(timer) };
+// The answer appears word by word as the model writes it, each word fading in. Text
+// that arrives in bursts is let out at an even pace, faster when there is a backlog,
+// so the display never falls far behind. Half-written words wait for their end.
+const FRAME_MS = 16;
+function wordStream(body) {
+  let target = ""; // all text received
+  let shown = 0; // characters on screen
+  let finished = false;
+  let frame = null;
+  let last = 0;
+  let idle = null; // resolves finish() once everything is on screen
+
+  function append(text) {
+    for (const part of text.split(/(\s+)/)) {
+      if (!part) continue;
+      if (/^\s+$/.test(part)) {
+        body.append(document.createTextNode(part));
+      } else {
+        const word = document.createElement("span");
+        word.className = "w";
+        word.textContent = part.replace(/\*\*/g, ""); // bold markers: shown as bold at the end
+        body.append(word);
+      }
+    }
+  }
+
+  function step() {
+    frame = null;
+    const now = performance.now();
+    // only whole words, unless the text is complete
+    const limit = finished ? target.length : target.search(/\s\S*$/) + 1;
+    if (shown >= limit) {
+      if (finished && idle) {
+        idle();
+        idle = null;
+      }
+      return;
+    }
+    const elapsed = last ? Math.min(100, now - last) : 16;
+    last = now;
+    const backlog = target.length - shown;
+    // a hidden tab (or reduced motion) gets everything at once
+    const instant = REDUCED_MOTION || document.hidden;
+    const perSecond = instant ? Infinity : Math.max(120, backlog / 0.6);
+    let next = Math.min(limit, shown + Math.max(1, Math.round((perSecond * elapsed) / 1000)));
+    next = Math.min(limit, next + (/^\S*/.exec(target.slice(next))[0].length)); // end of word
+    if (body.firstChild && !body.querySelector(".w")) body.replaceChildren(); // the dots
+    append(target.slice(shown, next));
+    shown = next;
+    scrollToBottom();
+    frame = setTimeout(step, FRAME_MS);
+  }
+
+  function kick() {
+    if (frame === null) frame = setTimeout(step, 0);
+  }
+
+  return {
+    get text() {
+      return target;
+    },
+    push(text) {
+      target += text;
+      kick();
+    },
+    reset() {
+      target = "";
+      shown = 0;
+      last = 0;
+    },
+    // resolves once every word is on screen
+    finish() {
+      finished = true;
+      if (shown >= target.length) return Promise.resolve();
+      return new Promise((resolve) => {
+        idle = resolve;
+        kick();
+      });
+    },
+    stop() {
+      if (frame !== null) clearTimeout(frame);
+      frame = null;
+      if (idle) idle();
+    },
+  };
 }
 
 // Server-Sent Events over a POST response: "event: name\ndata: {json}\n\n" blocks.
@@ -565,7 +679,7 @@ async function readEvents(response, handlers) {
         if (line.startsWith("event: ")) event = line.slice(7);
         else if (line.startsWith("data: ")) data += line.slice(6);
       }
-      if (handlers[event]) handlers[event](JSON.parse(data));
+      if (handlers[event]) await handlers[event](JSON.parse(data));
     }
   }
 }
@@ -575,12 +689,12 @@ function renderAnswer(reply, answer) {
   reply.body.replaceChildren(...formatAnswer(answer.text, byRef));
   reply.body.classList.add("rich");
   reply.node.classList.toggle("not-found", !answer.found);
-  const fromWeb = answer.origin === "web" && answer.found;
-  reply.node.classList.toggle("from-web", fromWeb);
-  if (fromWeb) {
+  const badgeText = answer.found ? ORIGIN_BADGES[answer.origin] : undefined;
+  reply.node.classList.toggle("from-web", Boolean(badgeText));
+  if (badgeText) {
     const badge = document.createElement("p");
     badge.className = "web-badge";
-    badge.textContent = "Not in your PDF · answered from a web search";
+    badge.textContent = badgeText;
     reply.body.prepend(badge);
   }
 
@@ -816,38 +930,24 @@ el.newChat.addEventListener("click", async () => {
   }
 });
 
-// ------------------------------------------------------------------ motion wiring
+// ------------------------------------------------------------------ layout wiring
 
-// The glow that follows the pointer over cards.
-const GLOW = ".doc, .suggestion, .dropzone, .message.assistant .bubble";
-document.addEventListener("pointermove", (event) => {
-  const card = event.target.closest && event.target.closest(GLOW);
-  if (!card) return;
-  const box = card.getBoundingClientRect();
-  card.style.setProperty("--mx", `${event.clientX - box.left}px`);
-  card.style.setProperty("--my", `${event.clientY - box.top}px`);
+// On narrow screens the sidebar is a drawer, opened from the header.
+const layout = document.querySelector(".layout");
+const navToggle = $("nav-toggle");
+function setNav(open) {
+  layout.classList.toggle("nav-open", open);
+  navToggle.setAttribute("aria-expanded", String(open));
+}
+navToggle.addEventListener("click", () => setNav(!layout.classList.contains("nav-open")));
+$("nav-scrim").addEventListener("click", () => setNav(false));
+// picking a document or a conversation closes the drawer
+$("sidebar").addEventListener("click", (event) => {
+  if (event.target.closest(".doc, .conv-open")) setNav(false);
 });
-document.addEventListener("pointerout", (event) => {
-  const card = event.target.closest && event.target.closest(GLOW);
-  if (card && !card.contains(event.relatedTarget)) {
-    card.style.removeProperty("--mx");
-    card.style.removeProperty("--my");
-  }
-});
-
-// A ripple from the point where a button is pressed.
-document.addEventListener("pointerdown", (event) => {
-  const button = event.target.closest && event.target.closest(".button, .send-button, .suggestion");
-  if (!button || button.disabled || REDUCED_MOTION) return;
-  const box = button.getBoundingClientRect();
-  const size = Math.max(box.width, box.height) * 2;
-  const ripple = document.createElement("span");
-  ripple.className = "ripple";
-  ripple.style.width = ripple.style.height = `${size}px`;
-  ripple.style.left = `${event.clientX - box.left - size / 2}px`;
-  ripple.style.top = `${event.clientY - box.top - size / 2}px`;
-  button.append(ripple);
-  ripple.addEventListener("animationend", () => ripple.remove(), { once: true });
+// widening the window past the breakpoint leaves no drawer open behind
+window.matchMedia("(max-width: 820px)").addEventListener("change", (event) => {
+  if (!event.matches) setNav(false);
 });
 
 // The jump-to-latest button appears when the conversation is scrolled up.
@@ -914,15 +1014,13 @@ el.suggestions.addEventListener("click", (event) => {
   ask(button.dataset.question);
 });
 
-// Light / dark: follows the system until the toggle is used, then remembers the choice.
+// Light / dark: light unless the toggle has been used, then the remembered choice.
 const THEME_KEY = "rag-pdf-theme";
 function applyTheme(theme) {
   if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
 }
 function currentTheme() {
-  const set = document.documentElement.dataset.theme;
-  if (set) return set;
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
 }
 try {
   applyTheme(localStorage.getItem(THEME_KEY));
@@ -982,9 +1080,21 @@ if (logoutButton) {
 }
 el.closeSource.addEventListener("click", closeSource);
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeSource();
+  if (event.key === "Escape") {
+    closeSource();
+    setNav(false);
+  }
 });
 
-loadDocuments().catch((error) => {
-  el.docStatus.textContent = `Could not reach the server: ${error.message}`;
-});
+loadDocuments()
+  .then(() => {
+    // reopen the document and conversation that were open before the reload
+    const last = lastPlace();
+    if (last && state.documents.some((d) => d.id === last.documentId)) {
+      return selectDocument(last.documentId, last.sessionId);
+    }
+    return undefined;
+  })
+  .catch((error) => {
+    el.docStatus.textContent = `Could not reach the server: ${error.message}`;
+  });

@@ -426,6 +426,26 @@ def test_conversations_survive_a_restart(make_app, client):
     assert [m["question"] for m in reply.get_json()["messages"]] == ["total revenues"]
 
 
+def test_a_processed_pdf_is_ready_after_a_restart_without_being_read_again(
+    make_app, client, monkeypatch
+):
+    ready_document(client)  # processed once: parsed, embedded and cached
+
+    def no_parsing(*args, **kwargs):
+        raise AssertionError("the PDF was parsed again")
+
+    monkeypatch.setattr("rag_pdf.loader.PDFLoader.load", no_parsing)
+    restarted = make_app().test_client()
+    [doc] = restarted.get("/api/documents").get_json()["documents"]
+    assert doc["status"] == "ready"  # no POST .../index needed
+    assert doc["from_cache"] is True
+
+
+def test_a_pdf_never_processed_waits_to_be_opened(client):
+    [doc] = client.get("/api/documents").get_json()["documents"]
+    assert doc["status"] == "new"
+
+
 def test_asking_in_a_saved_conversation_after_a_restart_reopens_it(make_app, client, llm):
     session = new_session(client)
     ask_and_wait(client, session, "total revenues")
@@ -488,6 +508,9 @@ def test_pdf_is_served_for_the_browser_viewer(client, data_dir):
     # a page CSP can break the browser's PDF viewer; pages keep theirs
     assert "Content-Security-Policy" not in response.headers
     assert "Content-Security-Policy" in client.get("/").headers
+    # the app's preview popup frames the PDF; nothing else may be framed
+    assert response.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert client.get("/").headers["X-Frame-Options"] == "DENY"
 
 
 def test_unknown_pdf(client):

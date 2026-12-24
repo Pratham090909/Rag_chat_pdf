@@ -3,6 +3,10 @@
 Each document is identified by a hash of its bytes, so the same file uploaded twice is
 one document, and an id never points at a file outside the data folder.
 Indexing runs in the background; the browser polls the document's status.
+
+A PDF is processed once: its index is cached on disk (see index_store.py). When the
+registry finds a PDF whose index is already cached (after a restart, say), it loads that
+index straight away, so the document shows as ready without being parsed again.
 """
 
 import hashlib
@@ -70,10 +74,12 @@ class DocumentRegistry:
         data_dir: str | Path,
         pipeline_factory: Callable[[], RAGPipeline],
         executor: Executor,
+        is_cached: Callable[[Path], bool] | None = None,
     ):
         self.data_dir = Path(data_dir)
         self._factory = pipeline_factory
         self._executor = executor
+        self._is_cached = is_cached
         self._lock = threading.Lock()
         self._entries: dict[str, DocumentEntry] = {}
         self._hash_cache: dict[tuple[str, int, int], str] = {}  # (path, size, mtime) -> id
@@ -87,15 +93,33 @@ class DocumentRegistry:
         return self._hash_cache[key]
 
     def scan(self) -> list[DocumentEntry]:
-        """All PDFs in the data folder, sorted by name, keeping known entries' state."""
+        """All PDFs in the data folder, sorted by name, keeping known entries' state.
+
+        PDFs seen for the first time whose index is already cached start loading it."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        found: list[DocumentEntry] = []
         with self._lock:
             for path in sorted(self.data_dir.glob("*.pdf"), key=lambda p: p.name.lower()):
                 if path.is_file() and not path.name.startswith("."):  # skip partial uploads
                     doc_id = self._doc_id(path)
                     if doc_id not in self._entries:
                         self._entries[doc_id] = DocumentEntry(doc_id, path.name, path)
-            return sorted(self._entries.values(), key=lambda e: e.name.lower())
+                        found.append(self._entries[doc_id])
+            entries = sorted(self._entries.values(), key=lambda e: e.name.lower())
+        for entry in found:
+            self._load_if_cached(entry)
+        return entries
+
+    def _load_if_cached(self, entry: DocumentEntry) -> None:
+        """Start loading ``entry``'s cached index, if it has one (no parsing needed)."""
+        if self._is_cached is None:
+            return
+        try:
+            cached = self._is_cached(entry.path)
+        except OSError:
+            return
+        if cached:
+            self.start_indexing(entry)
 
     def get(self, doc_id: str) -> DocumentEntry | None:
         if doc_id not in self._entries:
@@ -133,6 +157,7 @@ class DocumentRegistry:
         with self._lock:
             entry = DocumentEntry(doc_id, target.name, target)
             self._entries[doc_id] = entry
+        self._load_if_cached(entry)  # a PDF processed before, uploaded again
         # not "name": that is a LogRecord attribute, and logging refuses to overwrite it
         logger.info("pdf uploaded", extra={"document": doc_id, "file_name": target.name})
         return entry

@@ -54,6 +54,10 @@ class FakeLLM:
 
     @staticmethod
     def default_response(prompt: str) -> str:
+        if "general knowledge" in prompt:  # general fallback: knows nothing by default
+            return '{"found": false, "answer": ""}'
+        if "small talk" in prompt:
+            return '{"found": true, "answer": "Hello!"}'
         if '"standalone"' in prompt:  # combined follow-up rewrite
             return '{"standalone": "standalone question", "keywords": "keyword query"}'
         if "numbered passages" in prompt:  # answer
@@ -85,7 +89,7 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import os
 
     for name in list(os.environ):
-        if name.startswith("RAG_") or name == "GROQ_API_KEY":
+        if name.startswith("RAG_") or name in {"GROQ_API_KEY", "ANTHROPIC_API_KEY"}:
             monkeypatch.delenv(name)
     monkeypatch.setenv("RAG_CACHE_DIR", str(tmp_path / "rag_cache"))
     # no real web searches: a test that wants results passes its own searcher

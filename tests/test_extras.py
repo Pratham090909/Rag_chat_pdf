@@ -8,8 +8,9 @@ import pytest
 from rag_pdf import ChatSession, prompts
 from rag_pdf.cli import ask_and_print
 from rag_pdf.errors import WebSearchError
-from rag_pdf.pipeline import NO_QUESTIONS, WEB_FAILED, WEB_NOT_FOUND
+from rag_pdf.pipeline import NO_QUESTIONS, SMALL_TALK_DEFAULT, WEB_FAILED, WEB_NOT_FOUND
 from rag_pdf.questions import format_questions, is_question_request, request_topic
+from rag_pdf.smalltalk import is_small_talk
 from rag_pdf.websearch import DuckDuckGoSearcher, WebResult
 
 from .conftest import FakeLLM
@@ -45,10 +46,16 @@ def routed(
     document=NOT_FOUND_REPLY,
     web='{"found": true, "answer": "Plants make food [1]."}',
     questions=None,
+    general='{"found": true, "answer": "Plants turn light into sugar."}',
+    chat='{"found": true, "answer": "Hello! Ask me about your PDF."}',
 ):
     """An LLM that answers each kind of prompt with a fixed reply."""
 
     def respond(prompt: str) -> str:
+        if "general knowledge" in prompt:
+            return general
+        if "small talk" in prompt:
+            return chat
         if "web search results" in prompt:
             return web
         if "study questions" in prompt:
@@ -244,7 +251,7 @@ def test_answers_found_in_the_document_never_search(make_pipeline):
 
 def test_web_fallback_can_be_turned_off(make_pipeline):
     searcher = FakeSearcher()
-    pipeline = make_pipeline(routed(), web_fallback=False)
+    pipeline = make_pipeline(routed(), web_fallback=False, general_fallback=False)
     pipeline._web_searcher = searcher
     answer = ChatSession(pipeline).ask("what is photosynthesis")
     assert answer.text == prompts.NOT_FOUND and searcher.queries == []
@@ -260,10 +267,121 @@ def test_web_fallback_can_be_turned_off(make_pipeline):
 )
 def test_web_fallback_failures_are_not_found_answers(make_pipeline, searcher, web_reply, text):
     llm = routed(web=web_reply) if web_reply else routed()
-    pipeline = make_pipeline(llm)
+    pipeline = make_pipeline(llm, general_fallback=False)
     pipeline._web_searcher = searcher
     answer = ChatSession(pipeline).ask("what is photosynthesis")
     assert not answer.found and answer.text == text and answer.sources == []
+
+
+# ---------------------------------------------------------------- general knowledge
+
+
+@pytest.mark.parametrize(
+    ("searcher", "web_reply"),
+    [
+        (FakeSearcher(error=WebSearchError("blocked")), None),
+        (FakeSearcher(results=[]), None),
+        (FakeSearcher(), NOT_FOUND_REPLY),
+    ],
+)
+def test_when_the_web_fails_the_answer_comes_from_general_knowledge(
+    make_pipeline, searcher, web_reply
+):
+    llm = routed(web=web_reply) if web_reply else routed()
+    pipeline = make_pipeline(llm)
+    pipeline._web_searcher = searcher
+    stages: list[str] = []
+    answer = ChatSession(pipeline).ask("what is photosynthesis", on_status=stages.append)
+    assert stages == ["web", "general"]
+    assert answer.found and answer.origin == "general" and answer.sources == []
+    assert answer.text == "Plants turn light into sugar."
+
+
+def test_without_web_search_the_answer_comes_from_general_knowledge(make_pipeline):
+    searcher = FakeSearcher()
+    pipeline = make_pipeline(routed(), web_fallback=False)
+    pipeline._web_searcher = searcher
+    stages: list[str] = []
+    answer = ChatSession(pipeline).ask("what is photosynthesis", on_status=stages.append)
+    assert stages == ["general"] and searcher.queries == []
+    assert answer.origin == "general" and answer.found
+
+
+def test_general_answers_drop_citation_markers(make_pipeline):
+    llm = routed(web=NOT_FOUND_REPLY, general='{"found": true, "answer": "Sugar [1]."}')
+    pipeline = make_pipeline(llm)
+    pipeline._web_searcher = FakeSearcher()
+    assert ChatSession(pipeline).ask("what is photosynthesis").text == "Sugar."
+
+
+def test_general_not_found_keeps_the_earlier_answer(make_pipeline):
+    llm = routed(web=NOT_FOUND_REPLY, general=NOT_FOUND_REPLY)
+    pipeline = make_pipeline(llm)
+    pipeline._web_searcher = FakeSearcher()
+    answer = ChatSession(pipeline).ask("what does section 9 say")
+    assert not answer.found and answer.text == WEB_NOT_FOUND
+
+
+# ---------------------------------------------------------------- small talk
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "hi",
+        "Hello there!",
+        "hey",
+        "good morning",
+        "thanks",
+        "Thank you so much!",
+        "ok thanks",
+        "bye",
+        "how are you?",
+        "who are you",
+        "What can you do?",
+        "help",
+    ],
+)
+def test_small_talk_is_recognised(text):
+    assert is_small_talk(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "hi, what were total revenues?",
+        "what is photosynthesis",
+        "thanks for the revenue table, and the year before?",
+        "revenue",
+        "help me understand risk factors",
+        "hello world program",
+    ],
+)
+def test_questions_are_not_small_talk(text):
+    assert not is_small_talk(text)
+
+
+def test_small_talk_gets_a_chat_reply_without_searching(make_pipeline):
+    searcher = FakeSearcher()
+    llm = routed()
+    pipeline = make_pipeline(llm)
+    pipeline._web_searcher = searcher
+    answer = ChatSession(pipeline).ask("hi!")
+    assert answer.found and answer.origin == "chat" and answer.sources == []
+    assert answer.text == "Hello! Ask me about your PDF."
+    assert searcher.queries == [] and len(llm.prompts) == 1
+
+
+def test_small_talk_with_an_unusable_reply_still_answers(make_pipeline):
+    pipeline = make_pipeline(routed(chat=""))
+    assert ChatSession(pipeline).ask("hello").text == SMALL_TALK_DEFAULT
+
+
+def test_small_talk_can_be_turned_off(make_pipeline):
+    llm = routed()
+    session = ChatSession(make_pipeline(llm), small_talk=False)
+    session.ask("hi")
+    assert not any("small talk" in p for p in llm.prompts)
 
 
 def test_uncited_web_answer_lists_the_top_results(make_pipeline):
