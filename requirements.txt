@@ -40,7 +40,7 @@ itsdangerous==2.2.0
 Jinja2==3.1.6
 joblib==1.6.0
 jsonpatch==1.48
-jsonpointer==3.12
+jsonpointer==3.13
 kernels==0.19.1
 langchain-classic==1.1.0
 langchain-community==0.4.2
