@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint, types and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install
+        run: |
+          # CPU-only torch at the pinned version: the default wheel adds ~2 GB of CUDA
+          pip install "$(grep -E '^torch==' requirements.txt)" \
+            --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt -r requirements-dev.txt
+          pip install -e . --no-deps
+          # Chromium and its system libraries for the browser tests in tests/e2e
+          playwright install --with-deps chromium
+      - name: Ruff
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Mypy
+        run: mypy
+      - name: Tests
+        # offline: fake models and a fake LLM, so no API key; tests/e2e run in Chromium
+        run: pytest --cov
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit
+      - name: pip-audit
+        # Ignored advisories have no fixed release yet. Remove each line once one exists.
+        #   orjson 3.13.0, PYSEC-2026-4403..4406: buffer and key-cache bugs in
+        #     orjson.dumps/loads. Of the installed packages only mypy and torch import
+        #     it, both optionally; the app never hands it document or user data.
+        #   pillow 13.0.0, CVE-2026-137940: ImageMath integer overflow on a crafted
+        #     TIFF. The app reads PDFs only and never calls ImageMath.
+        run: >
+          pip-audit -r requirements.txt --no-deps --disable-pip --progress-spinner off
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln CVE-2026-137940
+
+  docker:
+    name: Docker image and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write a throwaway .env
+        # the smoke test asks no question, so the LLM key is a placeholder
+        run: |
+          {
+            echo "GROQ_API_KEY=ci-placeholder"
+            echo "RAG_WEB_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          } > .env
+      - name: Build and start
+        run: docker compose up -d --build --wait --wait-timeout 180
+      - name: Runs as a non-root user
+        run: test "$(docker compose exec -T app id -u)" != "0"
+      - name: Smoke test
+        env:
+          SMOKE_PASSWORD: ci-smoke-password-123
+        run: |
+          echo "$SMOKE_PASSWORD" | docker compose exec -T app rag-pdf users add smoke --password-stdin
+          python3 deploy/smoke_test.py --url http://127.0.0.1:8000 --username smoke
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs app
+      - name: Stop
+        if: always()
+        run: docker compose down -v

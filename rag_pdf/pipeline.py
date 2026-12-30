@@ -215,7 +215,12 @@ class RAGPipeline:
             candidates = [by_id[i] for i in sorted(fused, key=lambda i: -fused[i])]
 
             results = self._reranker.rank(
-                queries, candidates, final_k, search_weight=cfg.search_rank_weight
+                queries,
+                candidates,
+                final_k,
+                search_weight=cfg.search_rank_weight,
+                window=cfg.rerank_window,
+                window_top=cfg.rerank_window_top,
             )
         logger.info(
             "retrieved",

@@ -15,6 +15,7 @@ Each `[n]` points at the passage the fact came from, and the sources list only t
 
 - **Hybrid retrieval**: BM25 keyword search and FAISS vector search, merged with weighted reciprocal-rank fusion.
 - **Cross-encoder reranking** of the merged candidates before they reach the LLM, fused with the search ranking (`search_rank_weight`, default 0.5) so a table the small cross-encoder scores poorly can't sink from the top of the search results out of the top 8.
+- **Windowed reranking**: the top 10 search results are also scored in 600-character slices (each keeping its section header), and a passage counts with its best slice. A one-line answer at the end of a passage about something else ("We have served as the Company's auditor since 2005.") is no longer drowned out by the rest of the passage. `RAG_RERANK_WINDOW=0` turns it off.
 - **Query rewriting**: the LLM turns a question into document-style keywords ("Where is Tesla headquartered?" becomes "Tesla principal executive offices"), and the rewrite is fused with the original query.
 - **Table-aware PDF parsing**: tables are kept as laid out in the page text, where each figure stays on the line with its row label and below its year headers. Appending pdfplumber's markdown version as well (`--table-mode both`) is optional: it duplicates every table and loses the column headers on this filing.
 - **Section-based chunking**: pages are split at `ITEM n.` headings before size-based chunking, so short sections like "Item 4. Mine Safety Disclosures" get their own chunk.
@@ -30,7 +31,9 @@ Each `[n]` points at the passage the fact came from, and the sources list only t
 - **Evaluation harness**: 45 questions plus 6 multi-turn follow-up conversations and 7 unanswerable questions. It measures retrieval recall and MRR, keyword accuracy, an **LLM judge** for correctness and faithfulness, and abstention, and has a retrieval-only mode that needs no API key. A question whose LLM call fails is reported as an error rather than scored as a wrong answer, a used-up daily quota stops the run cleanly, and `--resume` finishes it later.
 - **Index cache**: the parsed, chunked and embedded document is saved to `.rag_cache/`, keyed by a hash of the PDF and of the indexing settings. Indexing the 10-K drops from 114 s to 0.2 s on later runs. The cache is plain JSON and NumPy files, never pickle, so a tampered cache file cannot run code.
 - **Streaming answers**: the answer is printed as the model writes it. An incremental parser pulls the answer text out of the model's JSON reply, including escapes split across chunks.
-- **Local web app**: `rag-pdf serve` opens a browser chat with PDF upload, streamed answers, clickable citations that show the cited passage, and saved conversations you can reopen later, with their memory for follow-ups. By default it runs only on your machine.
+- **Local web app**: `rag-pdf serve` opens a browser chat with PDF upload, answers that appear word by word as the model writes them, clickable citations that show the cited passage, a PDF preview, and saved conversations you can reopen later, with their memory for follow-ups. It works on phones as well as desktops. By default it runs only on your machine.
+- **A PDF is processed once**: a PDF whose index is in the cache is ready as soon as the app starts, without being read again, and the app reopens the document and conversation you last had open, after a reload or a restart.
+- **Groq by default, Claude optional**: answers come from Groq (`openai/gpt-oss-120b`, free tier). Set `RAG_LLM_PROVIDER=claude` and `ANTHROPIC_API_KEY` to use Claude instead.
 - **Deployable with user accounts**: `rag-pdf serve --auth`, or the Docker image, adds sign-in. Each person has their own password and sees only their own PDFs and conversations, with per-user limits on uploads and questions to protect the Groq quota. Docker Compose runs it on any server, with an optional Caddy front end for automatic HTTPS.
 - **Timeouts and retries**: each LLM request has a timeout (the client's default is none), and rate limits and server errors are retried with exponential backoff. A question that still fails is reported without ending the chat, and an evaluation run records the error and continues.
 
@@ -55,7 +58,7 @@ flowchart LR
 | `SectionChunker` | `rag_pdf/chunker.py` | split at ITEM headings, then by size |
 | `find_headings` | `rag_pdf/headings.py` | section headings from the layout, for any PDF |
 | `Tokenizer`, `HybridRetriever`, `Reranker` | `rag_pdf/retriever.py` | hybrid search and reranking |
-| `LLMClient`, `QueryRewriter` | `rag_pdf/llm.py` | Groq calls and question rewriting |
+| `LLMClient`, `ClaudeClient`, `QueryRewriter` | `rag_pdf/llm.py` | Groq or Claude calls and question rewriting |
 | `RAGPipeline` | `rag_pdf/pipeline.py` | index, retrieve, generate |
 | `IndexStore` | `rag_pdf/index_store.py` | on-disk index cache, keyed by PDF and settings |
 | `AnswerFieldStream` | `rag_pdf/streaming.py` | live answer text from a streaming JSON reply |
@@ -75,8 +78,8 @@ flowchart LR
 You need Python 3.12 and a free [Groq API key](https://console.groq.com).
 
 ```bash
-git clone https://github.com/Pratham090909/RAG-PDF-CHAT.git
-cd RAG-PDF-CHAT
+git clone https://github.com/Pratham090909/Rag_chat_pdf.git
+cd Rag_chat_pdf
 
 python -m venv .venv
 .venv\Scripts\activate          # Windows
@@ -93,6 +96,8 @@ Copy `.env.example` to `.env` and add your key:
 ```
 GROQ_API_KEY=your_key_here
 ```
+
+`.env` is in `.gitignore`, so your key is never committed; `.env.example` holds placeholders only. To answer with Claude instead of Groq, also set `RAG_LLM_PROVIDER=claude` and `ANTHROPIC_API_KEY` (Claude is a paid API).
 
 Put a PDF in the `data/` folder. The evaluation questions are written for Tesla's FY2025 10-K, which you can download from [SEC EDGAR](https://www.sec.gov/edgar) or Tesla's investor relations page. Save it as `data/tsla-20251231-gen.pdf`.
 
@@ -114,7 +119,7 @@ The first run on a PDF builds the index (about two minutes for the 139-page 10-K
 rag-pdf serve                    # then open http://127.0.0.1:5000
 ```
 
-Pick a PDF from `data/` or upload one (or drop it anywhere on the page), wait for the **Ready** badge, and ask questions, or click one of the starter questions. Answers stream in as the model writes them, with lists and bold text formatted. **Stop** ends an answer early, and **Copy** copies it. Click a citation such as `[2]` or a page chip to read the passage it came from, and **Open page N in the PDF** to see that page in the original document. Conversations are saved after their first answer and listed under **Conversations** for the selected PDF. Click one to reopen it, with its messages and its memory for follow-ups, or **×** to delete it. **New chat** starts a fresh conversation and keeps the current one in the list. They are stored in `data/conversations.db` (`RAG_WEB_CONVERSATIONS_DB` to change it). Ask for practice questions ("make 5 MCQs on revenue", or the **Make practice questions** starter) to get questions with cited answers. A question the PDF can't answer is looked up on the web: the answer is marked **Not in your PDF · answered from a web search**, and its citations open the web pages it used. Hovering a citation previews its passage, and a progress line shows each stage of an answer while it is prepared. The moon/sun button at the bottom of the sidebar switches between light and dark themes (it follows the system setting until you use it), and animations are turned off when the system asks for reduced motion. Options: `--data-dir data`, `--port 5000`, `--max-upload-mb 50`, `--model`, `--final-k`, `--log-level INFO`.
+Pick a PDF from `data/` or upload one (or drop it anywhere on the page), wait for the **Ready** badge, and ask questions, or click one of the starter questions. Clicking a document also opens a preview of the PDF in a popup on the same page (**Esc** or **×** closes it). A PDF processed before is ready at once: it is loaded from the index cache, not read again. Reloading the page, or restarting the app, brings back the document and conversation you had open. Answers appear word by word as the model writes them, after three pulsing dots while it thinks, with lists and bold text formatted. **Stop** ends an answer early, and **Copy** copies it. Click a citation such as `[2]` or a page chip to read the passage it came from, and **Open page N in the PDF** to see that page in the original document. Conversations are saved after their first answer and listed under **Conversations** for the selected PDF. Click one to reopen it, with its messages and its memory for follow-ups, or **×** to delete it. **New chat** starts a fresh conversation and keeps the current one in the list. They are stored in `data/conversations.db` (`RAG_WEB_CONVERSATIONS_DB` to change it). Ask for practice questions ("make 5 MCQs on revenue", or the **Make practice questions** starter) to get questions with cited answers. A question the PDF can't answer is looked up on the web: the answer is marked **Not in your PDF · answered from a web search**, and its citations open the web pages it used. Hovering a citation previews its passage. The page uses a light theme with pastel colours; the moon/sun button at the bottom of the sidebar switches to a dark theme and remembers your choice. The layout adapts to the window: on narrow screens the document list opens from the ☰ button, and the source passage slides up from the bottom. There are no hover animations, and the word-by-word effect is turned off when the system asks for reduced motion. Options: `--data-dir data`, `--port 5000`, `--max-upload-mb 50`, `--model`, `--final-k`, `--log-level INFO`.
 
 Without `--auth` the app is meant for your own machine:
 
@@ -271,34 +276,51 @@ The `RAG_*` pipeline settings work in the container as well. The image is built 
 pip install -r requirements-dev.txt
 pre-commit install          # lint and format on every commit
 
-pytest --cov                # unit tests: offline, no API key or model downloads
+pytest --cov                # offline: no API key or model downloads
 ruff check . && ruff format --check .
 mypy
 ```
 
-The tests replace the embedding model, cross-encoder and LLM with small fakes (see [`tests/conftest.py`](tests/conftest.py)), so the suite runs in seconds. [GitHub Actions](.github/workflows/ci.yml) runs on every push and pull request:
+The tests replace the embedding model, cross-encoder and LLM with small fakes (see [`tests/conftest.py`](tests/conftest.py)), so the suite runs in about a minute. [`tests/e2e`](tests/e2e) drives the web app in a real browser with [Playwright](https://playwright.dev/python/): opening the PDF preview, an answer arriving word by word and citing its page, the document and conversation coming back after a reload and after a server restart, the drawer on a phone-sized screen, and the theme switch. On Windows they use the installed Edge; elsewhere run `playwright install chromium` once. Without Playwright installed they are skipped.
 
-- lint, type checks and tests on Python 3.12;
-- a dependency audit ([pip-audit](https://github.com/pypa/pip-audit)) of every pinned package against known vulnerabilities. Four orjson advisories with no fixed release are ignored, with the reason, in the workflow; any other advisory fails the build;
+[GitHub Actions](.github/workflows/ci.yml) runs on every push and pull request:
+
+- lint, type checks, unit tests and the browser tests on Python 3.12;
+- a dependency audit ([pip-audit](https://github.com/pypa/pip-audit)) of every pinned package against known vulnerabilities. Four orjson advisories and one pillow advisory with no fixed release are ignored, each with the reason, in the workflow; any other advisory fails the build;
 - a Docker build, then the [smoke test](deploy/smoke_test.py) against the running container. This checks that the image starts, runs as a non-root user, and indexes a PDF with its bundled models while offline.
 
 [Dependabot](.github/dependabot.yml) opens weekly pull requests for outdated packages, the base image and the Actions, and each one goes through the same checks.
 
 ## Results
 
-Questions and expected answers are in [`eval_data.json`](eval_data.json). Latest run (default settings, 8 passages, answers by `openai/gpt-oss-120b`, judged by `openai/gpt-oss-20b`), with full answers, rewrites and judge reasoning in [`eval_results/2026-12-08-tesla-10k.json`](eval_results/2026-12-08-tesla-10k.json):
+Questions and expected answers are in [`eval_data.json`](eval_data.json). Latest full run (8 passages, answers by `openai/gpt-oss-120b` on Groq, judged by `openai/gpt-oss-20b`, before windowed reranking), with full answers, rewrites and judge reasoning in [`eval_results/2026-12-24-tesla-10k.json`](eval_results/2026-12-24-tesla-10k.json):
 
 | Question set | Recall@8 | MRR | Keyword accuracy | Judge: correct | Judge: faithful |
 |---|---|---|---|---|---|
 | 10-question dev set (used while tuning) | 100% | 0.914 | 100% | 100% | 100% |
-| 35 held-out questions | 94.3% | 0.703 | 94.3% | 94.3% | 100% |
-| 6 follow-up conversations | 100% | 0.722 | 100% | 100% | 100% |
+| 35 held-out questions | 94.3% | 0.703 | 94.3% | 94.3% | 97.1% |
+| 6 follow-up conversations | 100% | 0.694 | 100% | 100% | 100% |
 | 7 unanswerable questions | n/a | n/a | n/a | 7/7 declined | n/a |
+
+The run before it ([`2026-12-08`](eval_results/2026-12-08-tesla-10k.json)) had the same scores except 100% faithfulness on the held-out set and 0.722 MRR on follow-ups. The one "unfaithful" answer is "I couldn't find that information in the document" for stockholders' equity: it makes no claim, but the judge marked it unfaithful as well as incorrect. The follow-up MRR moves because each run's LLM rewrites the follow-ups slightly differently.
+
+### Fixing the two retrieval misses
+
+Both remaining misses had the right passage near the top of the first-stage search (BM25 ranked the auditor passage 1st), and the cross-encoder pushed it out. The auditor answer is the last line of a 1,024-character passage about other audit work: scored whole, the cross-encoder gives it -4.88; scored on a slice around that line, +1.25. Windowed reranking scores slices of the top 10 search results and keeps each passage's best score.
+
+Retrieval only, no query rewrite (`--retrieval-only --no-expand`, no API key needed):
+
+| Setting | Dev set: Recall@8 / MRR | Held-out: Recall@8 / MRR | Retrieval time per question (laptop CPU) |
+|---|---|---|---|
+| Before (no windows) | 90.0% / 0.833 | 97.1% / 0.724 | 3.3 s |
+| 600-character windows, top 10 results | 90.0% / 0.783 | **100% / 0.831** | 4.5 s |
+
+With the rewrites Groq actually produced for the two missed questions, both now reach the top 8 (the balance sheet at rank 2, the auditor sentence at rank 4); before, neither did. The window size was chosen on the dev set, where 400 and 600 tie, and 600 was kept because it cuts fewer slices. 300 and 400 also reached 100% held-out recall. Slicing every candidate instead of the top 10 gave the same scores at 6.9 s per question. The dev-set MRR drop is one question whose passage moved from 1st to 2nd. The full answer and judge evaluation has not been rerun with windows yet (it needs about two days of Groq's free daily quota).
 
 - **No hallucinations in 58 questions.** Every claim was supported by the retrieved passages, and all seven questions the filing cannot answer (other years, other companies, forecasts, data it doesn't report) were declined.
 - **The earlier miss is fixed.** "How much revenue did Tesla earn from the United States?" failed because the chunk holding the geographic revenue rows had lost the sentence introducing the table. Carrying table captions into chunks fixed it; all 14 of the original held-out questions are now answered correctly.
 - **Follow-ups work.** All six conversations were rewritten into correct standalone questions ("What was it in 2024?" became "What was the energy generation and storage segment revenue in 2024?") and answered correctly.
-- **Two misses remain, both retrieval.** "Total stockholders' equity" needs the balance sheet: hybrid search ranks it 2nd, and without the query rewrite it reaches the top 8, but the rewrite pulls in the equity incentive notes instead. "Since what year has the current auditor served Tesla?" needs one sentence at the end of the audit report. In both cases the model said it couldn't find the answer rather than guessing.
+- **The two retrieval misses in this run are fixed since** (see above). "Total stockholders' equity" needs the balance sheet, and the query rewrite pulled in the equity incentive notes instead; "Since what year has the current auditor served Tesla?" needs one sentence at the end of the audit report. In both cases the model said it couldn't find the answer rather than guessing.
 
 Read these numbers with care. The 21 newest held-out questions were written after the table-caption change, but the weight that fuses the search ranking into reranking was chosen by looking at all 45 single questions, so the held-out set is not fully unseen for that one setting. One held-out question moves the score by about 3 points. Two page labels were corrected after this run: the trading symbol and stock exchange also appear on page 32, where the model found them, so the run was rescored from its saved retrieved pages without new LLM calls.
 
@@ -330,6 +352,7 @@ Most of the improvement came from debugging retrieval, not from changing the mod
 - **Some failures were in the eval, not the retriever.** Models sometimes emit non-breaking spaces inside numbers, which broke keyword matching, and several facts appear legitimately on more than one page.
 - **Keyword grading is not stable across runs.** A rerun marked two correct answers wrong: "$94.83 billion" instead of "94,827", and "has no mine safety disclosures" instead of "not applicable". That is why the eval now has an LLM judge, and why the answer prompt asks for figures exactly as the filing states them.
 - **A missed table was a chunking problem, not a retrieval one.** The US revenue question failed because the chunk holding the geographic revenue rows had lost the sentence that introduced the table, so nothing in it said "revenue". Hybrid search still ranked it 4th, but the reranker pushed it to 7th and the query rewrite then pushed it out of the top 8. Carrying table captions into chunks raised its reranker score from -0.45 to 2.74.
+- **A passage can hide its own answer.** The cross-encoder scores a passage as a whole, so one relevant sentence among unrelated ones scores low even when keyword search ranks the passage first. Scoring slices of the top results, and keeping the best, found the auditor's tenure without changing the passages.
 - **More table formats did not mean better retrieval.** pdfplumber's markdown tables dropped the year headers on this filing and duplicated every table. Removing them cut the index by 7% without changing retrieval on any of the 24 questions, measured with the key-free `--retrieval-only` mode.
 
 ## Limitations
@@ -340,6 +363,7 @@ Most of the improvement came from debugging retrieval, not from changing the mod
 - Headings from the layout need a PDF that sets them in bold or a larger font. A document whose headings look like body text gets no section labels. Outside SEC filings, chunks are split by size, not at headings.
 - The full evaluation (answers and judge) covers one filing. With 35 held-out questions, one question moves the score by about 3 points. The second document is so far measured on retrieval only.
 - The models still load on every start (about 10 s), even when the index comes from the cache.
+- Reranking runs on the CPU: about 4.5 s per question on a laptop, of which windowed reranking adds about 1.2 s (`RAG_RERANK_WINDOW=0` to trade it back).
 - Cache entries are never deleted automatically; delete `.rag_cache/` to reclaim space.
 - The deployed app runs as one process: open document indexes and rate limits are kept in memory, so after a restart each PDF is indexed again (from the cache) and the hourly question count starts over. Accounts, PDFs and saved conversations are kept. It can't be scaled out to several servers as is.
 - Unit tests cover the pipeline's logic with fake models. Answer quality is measured separately by `rag-pdf eval`, which needs the real models and a Groq key.
@@ -351,4 +375,4 @@ Most of the improvement came from debugging retrieval, not from changing the mod
 
 ## Tech stack
 
-Python, Pydantic Settings, LangChain components, FAISS, rank_bm25, Sentence-Transformers (all-MiniLM-L6-v2 embeddings, ms-marco-MiniLM cross-encoder), pdfplumber, Groq API, DuckDuckGo search (ddgs), Flask, SQLite, Gunicorn, Docker, Caddy.
+Python, Pydantic Settings, LangChain components, FAISS, rank_bm25, Sentence-Transformers (all-MiniLM-L6-v2 embeddings, ms-marco-MiniLM cross-encoder), pdfplumber, Groq API (Anthropic SDK for the optional Claude provider), DuckDuckGo search (ddgs), Flask, SQLite, Gunicorn, Docker, Caddy, pytest and Playwright, GitHub Actions.

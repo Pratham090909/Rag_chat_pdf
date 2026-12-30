@@ -98,6 +98,12 @@ class Reranker:
     ``search_weight`` also fuses in the order the candidates arrive in (the first-stage
     search ranking). The small cross-encoder reads prose well but scores rows of numbers
     poorly, so a table that hybrid search ranks 2nd could otherwise sink out of the top k.
+
+    ``window`` (characters) also scores overlapping slices of each passage, each with the
+    passage's section header, and keeps the best score. A one-line answer at the end of a
+    passage about something else ("We have served as the Company's auditor since 2005.")
+    is otherwise drowned out by the rest of the passage. ``window_top`` limits the slicing
+    to the first candidates in search order, where such passages are, to save time.
     """
 
     def __init__(self, model_name: str, fusion_c: int = 10, model: PairScorer | None = None):
@@ -114,15 +120,41 @@ class Reranker:
         candidates: list[Document],
         top_k: int,
         search_weight: float = 0.0,
+        window: int = 0,
+        window_top: int | None = None,
     ) -> list[Document]:
         """Best ``top_k`` of ``candidates``, which must be in first-stage search order."""
         if not candidates:
             return []
+        sliced = len(candidates) if window_top is None else window_top
+        views = [
+            self._views(d.page_content, window if i < sliced else 0)
+            for i, d in enumerate(candidates)
+        ]
+        owner = [i for i, v in enumerate(views) for _ in v]
+        texts = [t for v in views for t in v]
         fused = [search_weight / (self._fusion_c + i) for i in range(len(candidates))]
         for query in queries:
-            scores = self._model.predict([[query, d.page_content] for d in candidates])
+            pair_scores = self._model.predict([[query, t] for t in texts])
+            scores = [float("-inf")] * len(candidates)
+            for i, s in zip(owner, pair_scores, strict=True):
+                scores[i] = max(scores[i], float(s))
             order = sorted(range(len(candidates)), key=lambda i: -scores[i])
             for rank, i in enumerate(order):
                 fused[i] += 1.0 / (self._fusion_c + rank)
         best = sorted(range(len(candidates)), key=lambda i: -fused[i])[:top_k]
         return [candidates[i] for i in best]
+
+    @staticmethod
+    def _views(text: str, window: int) -> list[str]:
+        """The whole passage, plus half-overlapping ``window``-character slices of its body
+        when it is longer than that. Each slice keeps the ``[section header]`` line."""
+        header, body = "", text
+        if text.startswith("[") and "\n" in text:
+            first, rest = text.split("\n", 1)
+            header, body = first + "\n", rest
+        if window <= 0 or len(body) <= window:
+            return [text]
+        step = max(window // 2, 1)
+        starts = range(0, len(body) - window + step, step)
+        return [text, *(header + body[s : s + window] for s in starts)]

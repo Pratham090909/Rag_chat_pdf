@@ -67,6 +67,9 @@ class Config(BaseSettings):
     rerank_fusion_c: int = Field(default=10, ge=0)  # rank-fusion constant across rewritten queries
     # weight of the first-stage search ranking in the final ranking (the reranker's is 1)
     search_rank_weight: float = Field(default=0.5, ge=0.0)
+    # also rerank slices of this many characters and keep each passage's best (0 = off)
+    rerank_window: int = Field(default=600, ge=0)
+    rerank_window_top: int = Field(default=10, ge=0)  # only for this many search results
     expand_queries: bool = True  # rewrite the question into filing-style keywords
 
     # beyond plain answers (the evaluator turns both off)

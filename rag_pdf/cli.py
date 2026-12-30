@@ -337,6 +337,10 @@ _RESUME_IGNORED = {
     "retrieval_only",
 }
 
+# Settings added after results files were first saved, with the value runs before them used.
+# A file without one of these keys ran with that value, whatever today's default is.
+_ADDED_LATER: dict[str, Any] = {"rerank_window": 0, "rerank_window_top": 10}
+
 
 def _load_previous(path: str, settings: dict[str, Any]) -> dict[str, Any]:
     """Results of an earlier run, checked to come from the same settings."""
@@ -349,7 +353,7 @@ def _load_previous(path: str, settings: dict[str, Any]) -> dict[str, Any]:
     changed = sorted(
         k
         for k in set(old) | set(settings)
-        if k not in _RESUME_IGNORED and old.get(k) != settings.get(k)
+        if k not in _RESUME_IGNORED and old.get(k, _ADDED_LATER.get(k)) != settings.get(k)
     )
     if changed:
         raise ConfigurationError(

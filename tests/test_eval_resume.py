@@ -164,6 +164,31 @@ def test_cli_resume_refuses_results_from_other_settings(cli_setup, capsys):
     assert "different settings (final_k)" in capsys.readouterr().err
 
 
+def _saved_before_rerank_windows(out):
+    saved = json.loads(out.read_text())
+    del saved["config"]["rerank_window"], saved["config"]["rerank_window_top"]
+    out.write_text(json.dumps(saved))
+
+
+def test_cli_resume_knows_results_from_before_a_setting_existed(cli_setup, monkeypatch):
+    # a run saved before rerank windows existed ran without them
+    args, out, pipeline_with, _ = cli_setup
+    pipeline_with(FakeLLM)
+    monkeypatch.setenv("RAG_RERANK_WINDOW", "0")
+    assert main([*args, "--output", str(out)]) == 0
+    _saved_before_rerank_windows(out)
+    assert main([*args, "--resume", str(out)]) == 0
+
+
+def test_cli_resume_refuses_old_results_under_a_new_default(cli_setup, capsys):
+    args, out, pipeline_with, _ = cli_setup
+    pipeline_with(FakeLLM)
+    assert main([*args, "--output", str(out)]) == 0
+    _saved_before_rerank_windows(out)
+    assert main([*args, "--resume", str(out)]) == 1  # windows are on by default now
+    assert "different settings (rerank_window)" in capsys.readouterr().err
+
+
 def test_cli_resume_with_a_missing_file_starts_fresh(cli_setup):
     args, out, pipeline_with, _ = cli_setup
     pipeline_with(FakeLLM)
